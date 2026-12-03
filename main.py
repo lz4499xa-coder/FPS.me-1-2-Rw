@@ -180,8 +180,12 @@ def ensure_logged_in(page, email: str, password: str):
         return
 
     print("  [Auth] 会话已失效，执行登录...")
-    email_input = page.locator("input[type='email'], input[name='email']").first
-    pwd_input = page.locator("input[type='password'], input[name='password']").first
+    email_input = page.locator(
+        "input[placeholder='Email' i], input[type='email'], input[name='email'], input[id='email'], input[name='username']"
+    ).first
+    pwd_input = page.locator(
+        "input[placeholder='Password' i], input[type='password'], input[name='password'], input[id='password']"
+    ).first
     email_input.wait_for(state="visible", timeout=20000)
 
     human_type(email_input, email)
@@ -299,6 +303,7 @@ def run_account(account: dict, used_ips: dict[str, str], total_accounts: int):
 
         launch_kwargs = {
             "user_data_dir": profile_dir,
+            "channel": "chrome",
             "headless": False,
             "viewport": meta["viewport"],
             "locale": "en-US",
