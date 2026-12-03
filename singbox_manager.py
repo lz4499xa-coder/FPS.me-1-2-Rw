@@ -25,9 +25,8 @@ def _extract_userinfo(parsed) -> str:
 
 
 class SingBoxManager:
-    def __init__(self, proxy_uri: str = "", custom_config_path: str = "", tag_name: str = "default"):
+    def __init__(self, proxy_uri: str = "", tag_name: str = "default"):
         self.proxy_uri = (proxy_uri or "").strip()
-        self.custom_config_path = (custom_config_path or "").strip()
         self.tag_name = tag_name
         self.listen_port = _get_free_port()
         self.runtime_config_path = f"/tmp/singbox_{self.listen_port}.json"
@@ -70,7 +69,7 @@ class SingBoxManager:
         if security == "reality":
             pbk = params.get("pbk", [""])[0]
             if not pbk:
-                raise ValueError("VLESS Reality 节点缺少 pbk (public_key) 参数")
+                raise ValueError("VLESS Reality 节点缺少 pbk 参数")
             tls_cfg["reality"] = {
                 "enabled": True,
                 "public_key": pbk,
@@ -187,7 +186,7 @@ class SingBoxManager:
             params = parse_qs(u.query)
             if not u.hostname:
                 raise ValueError("AnyTLS 链接缺少服务器地址")
-            outbound = {
+            return {
                 "type": "anytls",
                 "tag": "proxy",
                 "server": u.hostname,
@@ -195,24 +194,10 @@ class SingBoxManager:
                 "password": _extract_userinfo(u),
                 "tls": self._parse_tls(params, u.hostname, force_enable=True),
             }
-            return outbound
 
         raise ValueError(f"不支持的节点协议: {uri.split('://')[0]}")
 
     def _build_config(self) -> str:
-        if self.custom_config_path:
-            if not os.path.exists(self.custom_config_path):
-                raise FileNotFoundError(f"自定义 sing-box 配置文件不存在: {self.custom_config_path}")
-            # 读取自定义配置并覆写本地监听端口，避免多账号端口冲突
-            with open(self.custom_config_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-            if "inbounds" in cfg and cfg["inbounds"]:
-                cfg["inbounds"][0]["listen"] = "127.0.0.1"
-                cfg["inbounds"][0]["listen_port"] = self.listen_port
-            with open(self.runtime_config_path, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, indent=2, ensure_ascii=False)
-            return self.runtime_config_path
-
         outbound = self._parse_uri_to_outbound(self.proxy_uri)
         config = {
             "log": {"level": "warn", "timestamp": True},
@@ -235,8 +220,8 @@ class SingBoxManager:
         return self.runtime_config_path
 
     def start(self) -> None:
-        if not self.proxy_uri and not self.custom_config_path:
-            raise ValueError(f"[{self.tag_name}] 未配置出口节点。多账号风控模式下禁止直连，请配置 proxy_uri 或 singbox_config。")
+        if not self.proxy_uri:
+            raise ValueError(f"[{self.tag_name}] 未配置 proxy_uri，已禁止直连。")
 
         cfg_path = self._build_config()
         self._log_file = open(self.log_path, "w", encoding="utf-8")
@@ -251,20 +236,18 @@ class SingBoxManager:
         for _ in range(24):
             if self.process.poll() is not None:
                 self._close_log()
-                err = self._read_log()
-                raise RuntimeError(f"sing-box 启动失败:\n{err}")
+                raise RuntimeError(f"sing-box 启动失败:\n{self._read_log()}")
             try:
                 with socket.create_connection(("127.0.0.1", self.listen_port), timeout=0.5):
-                    print(f"[sing-box:{self.tag_name}] 本地端口已就绪。")
+                    print(f"[sing-box:{self.tag_name}] 本地代理已就绪。")
                     return
             except OSError:
                 time.sleep(0.5)
 
         self.stop()
-        raise TimeoutError(f"[{self.tag_name}] sing-box 监听超时。")
+        raise TimeoutError(f"[{self.tag_name}] sing-box 端口监听超时。")
 
     def verify_exit_ip(self) -> dict:
-        """通过本地代理校验真实出口 IP 与时区，防止假连或 IP 碰撞"""
         proxies = {"http": self.http_proxy_url, "https": self.http_proxy_url}
         endpoints = [
             "https://ipinfo.io/json",
@@ -286,7 +269,7 @@ class SingBoxManager:
                     }
             except Exception as e:
                 last_err = e
-        raise RuntimeError(f"[{self.tag_name}] 代理连通性校验失败，无法获取出口 IP: {last_err}")
+        raise RuntimeError(f"[{self.tag_name}] 代理连通性校验失败: {last_err}")
 
     def _close_log(self):
         if self._log_file and not self._log_file.closed:
