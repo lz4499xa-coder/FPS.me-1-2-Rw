@@ -269,7 +269,12 @@ class SingBoxManager:
                     }
             except Exception as e:
                 last_err = e
-        raise RuntimeError(f"[{self.tag_name}] 代理连通性校验失败: {last_err}")
+
+        sb_log = self._read_log().strip()
+        raise RuntimeError(
+            f"[{self.tag_name}] 代理连通性校验失败: {last_err}\n"
+            f"--- sing-box 日志 ---\n{sb_log or '(无日志输出)'}"
+        )
 
     def _close_log(self):
         if self._log_file and not self._log_file.closed:
