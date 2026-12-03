@@ -38,11 +38,11 @@ jobs:
           sudo chmod +x /usr/local/bin/sing-box
           sing-box version
 
-      - name: Install Python dependencies & Chromium
+      - name: Install Python dependencies & Chrome
         run: |
           pip install --no-cache-dir -r requirements.txt
-          patchright install chromium
-          patchright install-deps chromium
+          patchright install chrome
+          patchright install-deps chrome
 
       - name: Restore browser profiles cache
         uses: actions/cache/restore@v4
