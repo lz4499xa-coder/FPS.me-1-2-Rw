@@ -59,7 +59,6 @@ def send_telegram_photo(
             print("[Telegram] 截图通知发送成功。")
         else:
             print(f"[Telegram] 截图发送失败: {resp.status_code} - {resp.text}")
-            # 回退为纯文本通知，避免漏报
             send_telegram_message(bot_token, chat_id, caption, proxy_url=proxy_url)
     except Exception as e:
         print(f"[Telegram] 截图发送异常: {e}")
