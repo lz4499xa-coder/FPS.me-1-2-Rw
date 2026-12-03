@@ -3,6 +3,7 @@ import json
 import os
 import random
 import re
+import shutil
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -14,19 +15,17 @@ from tg_notifier import esc, send_telegram_message, send_telegram_photo
 
 load_dotenv()
 
-# 全局配置
 ACCOUNTS_FILE = os.getenv("ACCOUNTS_FILE", "./accounts.json")
 ACCOUNTS_JSON = os.getenv("ACCOUNTS_JSON", "").strip()
 DATA_DIR = os.getenv("DATA_DIR", "./data")
 TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
-TG_USE_ACCOUNT_PROXY = os.getenv("TG_USE_ACCOUNT_PROXY", "true").lower() == "true"
+TG_USE_ACCOUNT_PROXY = os.getenv("TG_USE_ACCOUNT_PROXY", "false").lower() == "true"
 
-# 风控防关联参数
 SKIP_JITTER = os.getenv("SKIP_JITTER", "false").lower() == "true"
-JITTER_MAX_SECONDS = int(os.getenv("JITTER_MAX_SECONDS", "600"))          # 启动随机延迟上限(秒)
-ACCOUNT_COOLDOWN_MIN = int(os.getenv("ACCOUNT_COOLDOWN_MIN", "30"))       # 账号间最小冷却(秒)
-ACCOUNT_COOLDOWN_MAX = int(os.getenv("ACCOUNT_COOLDOWN_MAX", "90"))       # 账号间最大冷却(秒)
+JITTER_MAX_SECONDS = int(os.getenv("JITTER_MAX_SECONDS", "600"))
+ACCOUNT_COOLDOWN_MIN = int(os.getenv("ACCOUNT_COOLDOWN_MIN", "30"))
+ACCOUNT_COOLDOWN_MAX = int(os.getenv("ACCOUNT_COOLDOWN_MAX", "90"))
 ALLOW_DIRECT_SINGLE = os.getenv("ALLOW_DIRECT_SINGLE", "false").lower() == "true"
 
 PROFILES_DIR = os.path.join(DATA_DIR, "profiles")
@@ -50,7 +49,7 @@ def human_pause(min_s: float = 1.2, max_s: float = 3.0):
 def human_type(locator, text: str):
     locator.click()
     human_pause(0.3, 0.7)
-    locator.fill("")  # 清空已有残留
+    locator.fill("")
     human_pause(0.2, 0.4)
     locator.press_sequentially(text, delay=random.randint(55, 145))
 
@@ -74,20 +73,18 @@ def load_accounts() -> list[dict]:
         with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
             accounts = json.load(f)
     else:
-        raise FileNotFoundError(f"未找到账号配置，请提供 {ACCOUNTS_FILE} 或设置 ACCOUNTS_JSON 环境变量。")
+        raise FileNotFoundError("未配置 ACCOUNTS_JSON 环境变量，且本地不存在 accounts.json。")
 
     if not isinstance(accounts, list) or not accounts:
-        raise ValueError("账号配置必须是非空 JSON 数组。")
+        raise ValueError("ACCOUNTS_JSON 必须是非空 JSON 数组。")
     return accounts
 
 
 def get_account_profile(email: str) -> tuple[str, dict]:
-    """为每个账号生成独立的持久化浏览器目录与固定分辨率"""
     acc_hash = hashlib.sha256(email.lower().strip().encode("utf-8")).hexdigest()[:12]
     profile_dir = os.path.join(PROFILES_DIR, acc_hash)
     os.makedirs(profile_dir, exist_ok=True)
 
-    # 清理异常退出残留的 Chromium 锁文件
     for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
         lock_path = os.path.join(profile_dir, lock_name)
         if os.path.lexists(lock_path):
@@ -108,6 +105,21 @@ def get_account_profile(email: str) -> tuple[str, dict]:
     return profile_dir, meta
 
 
+def trim_profile_cache(profile_dir: str):
+    """清理大体积临时缓存，保留 Cookie/LocalStorage，避免 GitHub Actions Cache 膨胀"""
+    heavy_dirs = [
+        os.path.join(profile_dir, "Default", "Cache"),
+        os.path.join(profile_dir, "Default", "Code Cache"),
+        os.path.join(profile_dir, "Default", "GPUCache"),
+        os.path.join(profile_dir, "Default", "Service Worker", "CacheStorage"),
+        os.path.join(profile_dir, "GrShaderCache"),
+        os.path.join(profile_dir, "ShaderCache"),
+    ]
+    for d in heavy_dirs:
+        if os.path.isdir(d):
+            shutil.rmtree(d, ignore_errors=True)
+
+
 def dismiss_cookie_banner(page):
     try:
         btn = page.locator("button:has-text('Reject optional'), button:has-text('Accept optional')").first
@@ -119,8 +131,7 @@ def dismiss_cookie_banner(page):
 
 
 def wait_for_turnstile(page, max_wait: int = 42) -> bool:
-    """温和等待 Cloudflare Turnstile 通过，严禁高频连点触发风控"""
-    print("  [Turnstile] 等待验证自动完成...")
+    print("  [Turnstile] 等待 Cloudflare 验证...")
     start = time.time()
     clicked_times = 0
 
@@ -136,7 +147,6 @@ def wait_for_turnstile(page, max_wait: int = 42) -> bool:
             return True
 
         elapsed = time.time() - start
-        # 仅在等待 10 秒和 24 秒后各尝试温和点击一次复选框
         if (elapsed > 10 and clicked_times == 0) or (elapsed > 24 and clicked_times == 1):
             try:
                 iframe = page.locator("iframe[src*='challenges.cloudflare.com']").first
@@ -149,12 +159,10 @@ def wait_for_turnstile(page, max_wait: int = 42) -> bool:
                         human_pause(0.2, 0.5)
                         page.mouse.click(tx, ty)
                         clicked_times += 1
-                        print(f"  [Turnstile] 执行第 {clicked_times} 次人工模拟点击...")
+                        print(f"  [Turnstile] 执行第 {clicked_times} 次模拟点击...")
             except Exception:
                 pass
-
         time.sleep(2)
-
     return False
 
 
@@ -168,10 +176,10 @@ def ensure_logged_in(page, email: str, password: str):
     dismiss_cookie_banner(page)
 
     if "/auth/login" not in page.url:
-        print("  [Auth] 复用本地浏览器会话，无需重新登录。")
+        print("  [Auth] 复用缓存会话成功，无需重新登录。")
         return
 
-    print("  [Auth] 会话已失效，执行拟人化登录...")
+    print("  [Auth] 会话已失效，执行登录...")
     email_input = page.locator("input[type='email'], input[name='email']").first
     pwd_input = page.locator("input[type='password'], input[name='password']").first
     email_input.wait_for(state="visible", timeout=20000)
@@ -182,7 +190,7 @@ def ensure_logged_in(page, email: str, password: str):
     human_pause(1.0, 2.0)
 
     if not wait_for_turnstile(page):
-        raise RuntimeError("Cloudflare Turnstile 验证超时，请检查该账号出口节点 IP 纯净度。")
+        raise RuntimeError("Cloudflare Turnstile 验证超时，请检查节点 IP 纯净度。")
 
     human_pause(0.8, 1.8)
     sign_in_btn = page.locator("button:has-text('Sign in')").first
@@ -199,7 +207,6 @@ def ensure_logged_in(page, email: str, password: str):
 
 
 def discover_server_ids(page) -> list[str]:
-    """从仪表盘页面自动提取所有服务器 ID"""
     hrefs = page.evaluate(
         """() => Array.from(document.querySelectorAll('a[href*="/server/"]')).map(a => a.getAttribute('href'))"""
     )
@@ -225,7 +232,7 @@ def process_single_server(page, server_id: str, screenshot_path: str) -> str:
     renew_btn = page.locator("button:has-text('Renew Now'), button:has-text('Renew')").first
     if renew_btn.is_visible(timeout=5000) and renew_btn.is_enabled():
         btn_text = renew_btn.inner_text().strip()
-        print(f"  [Renew] 发现可用续期按钮: {btn_text}，正在点击...")
+        print(f"  [Renew] 点击按钮: {btn_text}")
         human_click(page, renew_btn)
         human_pause(5.0, 7.5)
         try:
@@ -244,7 +251,6 @@ def run_account(account: dict, used_ips: dict[str, str], total_accounts: int):
     email = account.get("email", "").strip()
     password = account.get("password", "")
     proxy_uri = account.get("proxy_uri", "").strip()
-    singbox_config = account.get("singbox_config", "").strip()
     configured_sids = account.get("server_ids") or []
     custom_tz = account.get("timezone", "").strip()
 
@@ -254,30 +260,30 @@ def run_account(account: dict, used_ips: dict[str, str], total_accounts: int):
     if not email or not password:
         raise ValueError(f"账号 [{name}] 缺少 email 或 password。")
 
-    use_proxy = bool(proxy_uri or singbox_config)
+    use_proxy = bool(proxy_uri)
     if not use_proxy and not (ALLOW_DIRECT_SINGLE and total_accounts == 1):
         raise ValueError(f"账号 [{name}] 未配置独立代理节点，多账号模式下已拒绝直连以防封号。")
 
     sb = None
     proxy_for_tg = None
     exit_info = {"ip": "Direct", "country": "Local", "timezone": ""}
+    profile_dir = None
 
     try:
         if use_proxy:
-            sb = SingBoxManager(proxy_uri=proxy_uri, custom_config_path=singbox_config, tag_name=name)
+            sb = SingBoxManager(proxy_uri=proxy_uri, tag_name=name)
             sb.start()
             exit_info = sb.verify_exit_ip()
             exit_ip = exit_info["ip"]
             print(f"  [IP 校验] 出口 IP: {exit_ip} ({exit_info['country']}, TZ: {exit_info['timezone'] or 'N/A'})")
 
-            # 严防多账号出口 IP 碰撞
             if exit_ip in used_ips:
                 conflict_acc = used_ips[exit_ip]
                 msg = (
                     f"⚠️ <b>[FPS.ms 风控拦截]</b>\n"
                     f"账号：<code>{esc(name)}</code>\n"
                     f"原因：出口 IP <code>{esc(exit_ip)}</code> 与账号 <code>{esc(conflict_acc)}</code> 重复！\n"
-                    f"已自动跳过执行以防止多账号关联封禁。"
+                    f"已自动跳过执行以防关联封号。"
                 )
                 print(f"  [风控拦截] IP 碰撞: {exit_ip} 已被 {conflict_acc} 使用！")
                 send_telegram_message(TG_BOT_TOKEN, TG_CHAT_ID, msg, proxy_url=sb.http_proxy_url if TG_USE_ACCOUNT_PROXY else None)
@@ -357,6 +363,8 @@ def run_account(account: dict, used_ips: dict[str, str], total_accounts: int):
         print(f"  [Fatal] {e}")
         send_telegram_message(TG_BOT_TOKEN, TG_CHAT_ID, err_msg, proxy_url=proxy_for_tg)
     finally:
+        if profile_dir:
+            trim_profile_cache(profile_dir)
         if sb:
             sb.stop()
 
@@ -367,10 +375,9 @@ def main():
 
     if not SKIP_JITTER and JITTER_MAX_SECONDS > 0:
         jitter = random.randint(10, JITTER_MAX_SECONDS)
-        print(f"[Jitter] 为规避定时特征，随机等待 {jitter} 秒后启动...")
+        print(f"[Jitter] 随机延迟 {jitter} 秒后启动...")
         time.sleep(jitter)
 
-    # 随机打乱账号顺序，避免每次固定顺序访问
     random.shuffle(accounts)
     used_ips: dict[str, str] = {}
 
