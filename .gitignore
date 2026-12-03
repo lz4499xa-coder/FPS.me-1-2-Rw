@@ -1,0 +1,6 @@
+.env
+accounts.json
+data/
+__pycache__/
+*.pyc
+*.log
