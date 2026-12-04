@@ -75,6 +75,41 @@ def human_type(page, locator, text: str):
         time.sleep(random.uniform(0.045, 0.165))
 
 
+def goto_with_retry(page, url: str, sb: SingBoxManager | None = None, retries: int = 3):
+    """页面导航带代理断流自愈重试，并打印 sing-box 诊断日志"""
+    net_errors = (
+        "ERR_TIMED_OUT",
+        "ERR_CONNECTION_RESET",
+        "ERR_TUNNEL_CONNECTION_FAILED",
+        "ERR_EMPTY_RESPONSE",
+        "ERR_PROXY_CONNECTION_FAILED",
+        "Timeout",
+    )
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            return
+        except Exception as e:
+            last_err = e
+            err_str = str(e)
+            first_line = err_str.splitlines()[0] if err_str else str(type(e))
+            print(f"  [Nav] 第 {attempt}/{retries} 次访问 {url} 失败: {first_line}")
+            if sb:
+                sb_log = sb.get_recent_log().strip()
+                if sb_log:
+                    print(f"  [sing-box 诊断日志]\n{sb_log}")
+
+            if attempt < retries and any(k in err_str for k in net_errors):
+                if sb:
+                    print("  [Nav] 检测到代理链路超时，保持原端口重启 sing-box 重建握手...")
+                    sb.restart_same_port()
+                human_pause(2.5, 4.5)
+            else:
+                raise
+    raise last_err
+
+
 def load_accounts() -> list[dict]:
     if ACCOUNTS_JSON:
         accounts = json.loads(ACCOUNTS_JSON)
@@ -188,8 +223,8 @@ def wait_for_turnstile(page, max_wait: int = 36) -> bool:
     return False
 
 
-def ensure_logged_in(page, email: str, password: str):
-    page.goto("https://panel.fps.ms/dashboard", wait_until="domcontentloaded", timeout=60000)
+def ensure_logged_in(page, email: str, password: str, sb: SingBoxManager | None = None):
+    goto_with_retry(page, "https://panel.fps.ms/dashboard", sb=sb, retries=3)
     try:
         page.wait_for_load_state("networkidle", timeout=15000)
     except Exception:
@@ -204,7 +239,7 @@ def ensure_logged_in(page, email: str, password: str):
     for attempt in range(1, 3):
         print(f"  [Auth] 会话已失效，执行登录（第 {attempt}/2 次尝试）...")
         if attempt > 1:
-            page.goto("https://panel.fps.ms/auth/login", wait_until="domcontentloaded", timeout=60000)
+            goto_with_retry(page, "https://panel.fps.ms/auth/login", sb=sb, retries=2)
             try:
                 page.wait_for_load_state("networkidle", timeout=15000)
             except Exception:
@@ -212,7 +247,6 @@ def ensure_logged_in(page, email: str, password: str):
             human_pause(3.0, 5.0)
             dismiss_cookie_banner(page)
 
-        # 先自然移动鼠标，等待 Turnstile 初始化完成
         human_move_idle(page)
 
         email_input = page.locator(
@@ -261,10 +295,10 @@ def discover_server_ids(page) -> list[str]:
     return ids
 
 
-def process_single_server(page, server_id: str, screenshot_path: str) -> str:
+def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBoxManager | None = None) -> str:
     billing_url = f"https://panel.fps.ms/server/{server_id}/billing"
     print(f"  [Renew] 访问服务器 {server_id} 账单页...")
-    page.goto(billing_url, wait_until="domcontentloaded", timeout=60000)
+    goto_with_retry(page, billing_url, sb=sb, retries=3)
     try:
         page.wait_for_load_state("networkidle", timeout=15000)
     except Exception:
@@ -340,7 +374,6 @@ def run_account(account: dict, used_ips: dict[str, str], total_accounts: int):
         safe_tag = re.sub(r"[^a-zA-Z0-9_-]", "_", name)[:24]
         last_screenshot = os.path.join(SHOTS_DIR, f"{safe_tag}.png")
 
-        # 通过 OS 级环境变量注入时区，避免触发 Chrome CDP Emulation 检测
         browser_env = os.environ.copy()
         browser_env["TZ"] = tz_id
         browser_env["LANG"] = "en_US.UTF-8"
@@ -350,7 +383,6 @@ def run_account(account: dict, used_ips: dict[str, str], total_accounts: int):
             "--window-position=0,0",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         ]
-        # 仅在 root 容器环境下附加 --no-sandbox，GitHub Actions 普通用户保持原生沙盒
         if hasattr(os, "geteuid") and os.geteuid() == 0:
             chrome_args.append("--no-sandbox")
 
@@ -363,7 +395,6 @@ def run_account(account: dict, used_ips: dict[str, str], total_accounts: int):
             "args": chrome_args,
         }
         if sb:
-            # 使用 HTTP 代理走 CONNECT 隧道，DNS 自动由远端节点解析，规避 SOCKS5 兼容问题
             launch_kwargs["proxy"] = {"server": sb.http_proxy_url}
 
         results = []
@@ -372,7 +403,7 @@ def run_account(account: dict, used_ips: dict[str, str], total_accounts: int):
             page = context.pages[0] if context.pages else context.new_page()
 
             try:
-                ensure_logged_in(page, email, password)
+                ensure_logged_in(page, email, password, sb=sb)
                 sids = configured_sids if configured_sids else discover_server_ids(page)
 
                 if not sids:
@@ -381,7 +412,7 @@ def run_account(account: dict, used_ips: dict[str, str], total_accounts: int):
                 else:
                     for idx, sid in enumerate(sids):
                         shot_path = os.path.join(SHOTS_DIR, f"{safe_tag}_{sid}.png")
-                        res = process_single_server(page, sid, shot_path)
+                        res = process_single_server(page, sid, shot_path, sb=sb)
                         results.append(res)
                         last_screenshot = shot_path
                         if idx < len(sids) - 1:
