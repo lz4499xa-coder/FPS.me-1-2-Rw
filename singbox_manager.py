@@ -174,7 +174,6 @@ class SingBoxManager:
                 "password": _extract_userinfo(u),
                 "tls": self._parse_tls(params, u.hostname, force_enable=True),
             }
-            # 兼容端口跳跃参数 mport=20000-30000
             mport = params.get("mport", [""])[0].strip()
             if mport:
                 ports = []
@@ -215,7 +214,7 @@ class SingBoxManager:
     def _build_config(self) -> str:
         outbound = self._parse_uri_to_outbound(self.proxy_uri)
         config = {
-            "log": {"level": "info", "timestamp": True},
+            "log": {"level": "warn", "timestamp": True},
             "inbounds": [
                 {
                     "type": "mixed",
@@ -251,7 +250,7 @@ class SingBoxManager:
         for _ in range(24):
             if self.process.poll() is not None:
                 self._close_log()
-                raise RuntimeError(f"sing-box 启动失败:\n{self._read_log()}")
+                raise RuntimeError(f"sing-box 启动失败:\n{self.get_recent_log()}")
             try:
                 with socket.create_connection(("127.0.0.1", self.listen_port), timeout=0.5):
                     print(f"[sing-box:{self.tag_name}] 本地代理已就绪。")
@@ -261,6 +260,18 @@ class SingBoxManager:
 
         self.stop()
         raise TimeoutError(f"[{self.tag_name}] sing-box 端口监听超时。")
+
+    def restart_same_port(self) -> None:
+        """保持同一本地监听端口重启 sing-box，强制重建上游代理握手"""
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+        self._close_log()
+        time.sleep(2)
+        self.start()
 
     def _restart_for_retry(self):
         self.stop()
@@ -311,7 +322,7 @@ class SingBoxManager:
                 )
                 self._restart_for_retry()
 
-        sb_log = self._read_log().strip()
+        sb_log = self.get_recent_log().strip()
         raise RuntimeError(
             f"[{self.tag_name}] 代理连通性校验失败（已重试 {max_retries} 次）: {last_err}\n"
             f"--- sing-box 日志 ---\n{sb_log or '(无日志输出)'}"
@@ -321,7 +332,7 @@ class SingBoxManager:
         if self._log_file and not self._log_file.closed:
             self._log_file.close()
 
-    def _read_log(self) -> str:
+    def get_recent_log(self) -> str:
         if os.path.exists(self.log_path):
             with open(self.log_path, "r", encoding="utf-8", errors="ignore") as f:
                 return f.read()[-1500:]
