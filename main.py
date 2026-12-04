@@ -33,37 +33,46 @@ SHOTS_DIR = os.path.join(DATA_DIR, "screenshots")
 os.makedirs(PROFILES_DIR, exist_ok=True)
 os.makedirs(SHOTS_DIR, exist_ok=True)
 
-COMMON_VIEWPORTS = [
-    {"width": 1366, "height": 768},
-    {"width": 1440, "height": 900},
-    {"width": 1536, "height": 864},
-    {"width": 1600, "height": 900},
-    {"width": 1920, "height": 1080},
-]
-
 
 def human_pause(min_s: float = 1.2, max_s: float = 3.0):
     time.sleep(random.uniform(min_s, max_s))
 
 
-def human_type(locator, text: str):
-    locator.click()
-    human_pause(0.3, 0.7)
-    locator.fill("")
-    human_pause(0.2, 0.4)
-    locator.press_sequentially(text, delay=random.randint(55, 145))
+def human_move_idle(page):
+    """在页面上进行自然鼠标移动，为 Turnstile 提供正常交互遥测"""
+    try:
+        for _ in range(random.randint(2, 4)):
+            x = random.uniform(180, 960)
+            y = random.uniform(160, 680)
+            page.mouse.move(x, y, steps=random.randint(12, 26))
+            time.sleep(random.uniform(0.25, 0.7))
+    except Exception:
+        pass
 
 
 def human_click(page, locator):
     box = locator.bounding_box()
     if box:
-        x = box["x"] + box["width"] * random.uniform(0.3, 0.7)
-        y = box["y"] + box["height"] * random.uniform(0.3, 0.7)
-        page.mouse.move(x, y, steps=random.randint(8, 18))
-        human_pause(0.15, 0.45)
+        x = box["x"] + box["width"] * random.uniform(0.28, 0.72)
+        y = box["y"] + box["height"] * random.uniform(0.32, 0.68)
+        page.mouse.move(x, y, steps=random.randint(12, 24))
+        human_pause(0.18, 0.45)
         page.mouse.click(x, y)
     else:
         locator.click()
+
+
+def human_type(page, locator, text: str):
+    """纯键盘逐字随机间隔输入，不使用合成 fill()"""
+    human_click(page, locator)
+    human_pause(0.25, 0.55)
+    page.keyboard.press("Control+A")
+    human_pause(0.08, 0.2)
+    page.keyboard.press("Backspace")
+    human_pause(0.15, 0.35)
+    for ch in text:
+        page.keyboard.type(ch)
+        time.sleep(random.uniform(0.045, 0.165))
 
 
 def load_accounts() -> list[dict]:
@@ -80,7 +89,7 @@ def load_accounts() -> list[dict]:
     return accounts
 
 
-def get_account_profile(email: str) -> tuple[str, dict]:
+def get_account_profile(email: str) -> str:
     acc_hash = hashlib.sha256(email.lower().strip().encode("utf-8")).hexdigest()[:12]
     profile_dir = os.path.join(PROFILES_DIR, acc_hash)
     os.makedirs(profile_dir, exist_ok=True)
@@ -93,16 +102,7 @@ def get_account_profile(email: str) -> tuple[str, dict]:
             except OSError:
                 pass
 
-    meta_path = os.path.join(profile_dir, "profile_meta.json")
-    if os.path.exists(meta_path):
-        with open(meta_path, "r", encoding="utf-8") as f:
-            meta = json.load(f)
-    else:
-        meta = {"viewport": random.choice(COMMON_VIEWPORTS)}
-        with open(meta_path, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2)
-
-    return profile_dir, meta
+    return profile_dir
 
 
 def trim_profile_cache(profile_dir: str):
@@ -130,38 +130,60 @@ def dismiss_cookie_banner(page):
         pass
 
 
-def wait_for_turnstile(page, max_wait: int = 42) -> bool:
+def get_turnstile_token(page) -> str:
+    """用原生 locator 读取隐藏 token，减少主线程 JS evaluate 干扰"""
+    try:
+        el = page.locator('input[name="cf-turnstile-response"]').first
+        if el.count() > 0:
+            val = el.input_value(timeout=1000)
+            return val.strip() if val else ""
+    except Exception:
+        pass
+    return ""
+
+
+def locate_turnstile_box(page):
+    selectors = [
+        "iframe[src*='challenges.cloudflare.com']",
+        "iframe[title*='Cloudflare']",
+        ".cf-turnstile",
+        "div[data-sitekey]",
+    ]
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.is_visible(timeout=800):
+                box = loc.bounding_box()
+                if box and box["width"] > 40 and box["height"] > 20:
+                    return box
+        except Exception:
+            continue
+    return None
+
+
+def wait_for_turnstile(page, max_wait: int = 36) -> bool:
     print("  [Turnstile] 等待 Cloudflare 验证...")
     start = time.time()
     clicked_times = 0
 
     while time.time() - start < max_wait:
-        token = page.evaluate(
-            """() => {
-                const el = document.querySelector('input[name="cf-turnstile-response"]');
-                return el ? el.value : '';
-            }"""
-        )
-        if token and len(token) > 20:
+        token = get_turnstile_token(page)
+        if len(token) > 20:
             print("  [Turnstile] 验证通过。")
             return True
 
         elapsed = time.time() - start
-        if (elapsed > 10 and clicked_times == 0) or (elapsed > 24 and clicked_times == 1):
-            try:
-                iframe = page.locator("iframe[src*='challenges.cloudflare.com']").first
-                if iframe.is_visible(timeout=1000):
-                    box = iframe.bounding_box()
-                    if box:
-                        tx = box["x"] + random.uniform(24, 36)
-                        ty = box["y"] + box["height"] * random.uniform(0.42, 0.58)
-                        page.mouse.move(tx, ty, steps=random.randint(10, 20))
-                        human_pause(0.2, 0.5)
-                        page.mouse.click(tx, ty)
-                        clicked_times += 1
-                        print(f"  [Turnstile] 执行第 {clicked_times} 次模拟点击...")
-            except Exception:
-                pass
+        if (elapsed > 10 and clicked_times == 0) or (elapsed > 22 and clicked_times == 1):
+            box = locate_turnstile_box(page)
+            if box:
+                tx = box["x"] + random.uniform(24, 34)
+                ty = box["y"] + box["height"] * random.uniform(0.45, 0.55)
+                page.mouse.move(tx, ty, steps=random.randint(15, 28))
+                human_pause(0.25, 0.55)
+                page.mouse.click(tx, ty)
+                clicked_times += 1
+                print(f"  [Turnstile] 执行第 {clicked_times} 次模拟点击...")
+
         time.sleep(2)
     return False
 
@@ -179,44 +201,61 @@ def ensure_logged_in(page, email: str, password: str):
         print("  [Auth] 复用缓存会话成功，无需重新登录。")
         return
 
-    print("  [Auth] 会话已失效，执行登录...")
-    email_input = page.locator(
-        "input[placeholder='Email' i], input[type='email'], input[name='email'], input[id='email'], input[name='username']"
-    ).first
-    pwd_input = page.locator(
-        "input[placeholder='Password' i], input[type='password'], input[name='password'], input[id='password']"
-    ).first
-    email_input.wait_for(state="visible", timeout=20000)
+    for attempt in range(1, 3):
+        print(f"  [Auth] 会话已失效，执行登录（第 {attempt}/2 次尝试）...")
+        if attempt > 1:
+            page.goto("https://panel.fps.ms/auth/login", wait_until="domcontentloaded", timeout=60000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
+            human_pause(3.0, 5.0)
+            dismiss_cookie_banner(page)
 
-    human_type(email_input, email)
-    human_pause(0.6, 1.5)
-    human_type(pwd_input, password)
-    human_pause(1.0, 2.0)
+        # 先自然移动鼠标，等待 Turnstile 初始化完成
+        human_move_idle(page)
 
-    if not wait_for_turnstile(page):
-        raise RuntimeError("Cloudflare Turnstile 验证超时，请检查节点 IP 纯净度。")
+        email_input = page.locator(
+            "input[placeholder='Email' i], input[type='email'], input[name='email'], input[id='email'], input[name='username']"
+        ).first
+        pwd_input = page.locator(
+            "input[placeholder='Password' i], input[type='password'], input[name='password'], input[id='password']"
+        ).first
+        email_input.wait_for(state="visible", timeout=20000)
 
-    human_pause(0.8, 1.8)
-    sign_in_btn = page.locator("button:has-text('Sign in')").first
-    human_click(page, sign_in_btn)
+        human_type(page, email_input, email)
+        human_pause(0.6, 1.4)
+        human_type(page, pwd_input, password)
+        human_pause(1.0, 2.0)
 
-    page.wait_for_url("**/dashboard**", timeout=35000)
-    try:
-        page.wait_for_load_state("networkidle", timeout=15000)
-    except Exception:
-        pass
-    human_pause(2.5, 4.5)
-    dismiss_cookie_banner(page)
-    print("  [Auth] 登录成功。")
+        if wait_for_turnstile(page, max_wait=36):
+            human_pause(0.8, 1.8)
+            sign_in_btn = page.locator("button:has-text('Sign in')").first
+            human_click(page, sign_in_btn)
+
+            page.wait_for_url("**/dashboard**", timeout=35000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
+            human_pause(2.5, 4.5)
+            dismiss_cookie_banner(page)
+            print("  [Auth] 登录成功。")
+            return
+
+        print(f"  [Auth] 第 {attempt} 次 Turnstile 未通过，准备刷新重试...")
+        human_pause(3.0, 5.0)
+
+    raise RuntimeError("Cloudflare Turnstile 验证失败（已重试 2 次）。")
 
 
 def discover_server_ids(page) -> list[str]:
-    hrefs = page.evaluate(
-        """() => Array.from(document.querySelectorAll('a[href*="/server/"]')).map(a => a.getAttribute('href'))"""
-    )
     ids = []
-    for href in hrefs:
-        m = re.search(r"/server/([a-zA-Z0-9_-]+)", href or "")
+    links = page.locator('a[href*="/server/"]')
+    count = links.count()
+    for i in range(count):
+        href = links.nth(i).get_attribute("href") or ""
+        m = re.search(r"/server/([a-zA-Z0-9_-]+)", href)
         if m and m.group(1) not in ids:
             ids.append(m.group(1))
     return ids
@@ -296,28 +335,36 @@ def run_account(account: dict, used_ips: dict[str, str], total_accounts: int):
             used_ips[exit_ip] = name
             proxy_for_tg = sb.http_proxy_url if TG_USE_ACCOUNT_PROXY else None
 
-        profile_dir, meta = get_account_profile(email)
+        profile_dir = get_account_profile(email)
         tz_id = custom_tz or exit_info.get("timezone") or "Europe/Amsterdam"
         safe_tag = re.sub(r"[^a-zA-Z0-9_-]", "_", name)[:24]
         last_screenshot = os.path.join(SHOTS_DIR, f"{safe_tag}.png")
+
+        # 通过 OS 级环境变量注入时区，避免触发 Chrome CDP Emulation 检测
+        browser_env = os.environ.copy()
+        browser_env["TZ"] = tz_id
+        browser_env["LANG"] = "en_US.UTF-8"
+
+        chrome_args = [
+            "--window-size=1920,1080",
+            "--window-position=0,0",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        ]
+        # 仅在 root 容器环境下附加 --no-sandbox，GitHub Actions 普通用户保持原生沙盒
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            chrome_args.append("--no-sandbox")
 
         launch_kwargs = {
             "user_data_dir": profile_dir,
             "channel": "chrome",
             "headless": False,
-            "viewport": meta["viewport"],
-            "locale": "en-US",
-            "timezone_id": tz_id,
-            "args": [
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-            ],
+            "no_viewport": True,
+            "env": browser_env,
+            "args": chrome_args,
         }
         if sb:
-            launch_kwargs["proxy"] = {"server": sb.socks5_proxy_url}
-            launch_kwargs["args"].append("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1")
+            # 使用 HTTP 代理走 CONNECT 隧道，DNS 自动由远端节点解析，规避 SOCKS5 兼容问题
+            launch_kwargs["proxy"] = {"server": sb.http_proxy_url}
 
         results = []
         with sync_playwright() as p:
