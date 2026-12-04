@@ -295,52 +295,70 @@ def discover_server_ids(page) -> list[str]:
     return ids
 
 
+def find_renew_button(page):
+    """兼容过期页 (+ Renew Now) 与在线账单页 (+ Add 24 hours / + Add 7 days) 按钮"""
+    pattern = re.compile(
+        r"(renew(\s+now)?|\+?\s*add\s+\d+\s*(hour|hr|day|week)s?|extend\s+\d+)",
+        re.I,
+    )
+    candidates = page.locator("button").filter(has_text=pattern)
+    count = candidates.count()
+    for i in range(count):
+        btn = candidates.nth(i)
+        try:
+            if not btn.is_visible(timeout=1000):
+                continue
+            txt = " ".join(btn.inner_text(timeout=1000).split())
+            low = txt.lower()
+            if any(bad in low for bad in ("upgrade", "pro", "delete", "balance", "fund", "credit")):
+                continue
+            return btn, txt
+        except Exception:
+            continue
+    return None, ""
+
+
 def extract_expiry_info(page) -> tuple[bool, str]:
-    """提取账单页的过期状态与到期/剩余时间"""
+    """提取账单页的过期状态、剩余时间徽章与到期日期"""
     try:
         raw_text = page.locator("body").inner_text(timeout=5000)
     except Exception:
         return False, ""
 
-    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    lines = [" ".join(line.split()) for line in raw_text.splitlines() if line.strip()]
     lower_all = raw_text.lower()
     is_expired = any(
         k in lower_all for k in ("free server expired", "time to renew", "server expired")
     )
 
-    label_keywords = (
-        "server expired",
-        "server expires",
-        "expires in",
-        "expires at",
-        "expires on",
-        "expires:",
-        "expiring",
-        "time remaining",
-        "remaining time",
-        "renews in",
-        "next renewal",
-        "valid until",
-        "active until",
-        "renewal window",
+    rem_pattern = re.compile(
+        r"\b\d+\s*[dhms]\b.*\bremaining\b|\bremaining\b.*\b\d+\s*[dhms]\b",
+        re.I,
+    )
+    exp_start_pattern = re.compile(
+        r"^(server\s+expired|server\s+expires|expires\b|time\s+remaining|remaining\s+time|next\s+renewal|valid\s+until|active\s+until)",
+        re.I,
     )
 
     matched = []
     for i, line in enumerate(lines):
-        low = line.lower()
-        if any(k in low for k in label_keywords):
+        entry = ""
+        if rem_pattern.search(line):
+            entry = line
+        elif exp_start_pattern.match(line):
             if not re.search(r"\d", line) and i + 1 < len(lines):
                 entry = f"{line} {lines[i + 1]}"
             else:
                 entry = line
-            if entry not in matched:
-                matched.append(entry)
+
+        if entry and len(entry) <= 100 and entry not in matched:
+            matched.append(entry)
 
     return is_expired, " | ".join(matched[:2])
 
 
 def extract_toast_text(page) -> str:
-    """读取页面可见的 Toast/Alert 提示信息（如右下角错误弹窗）"""
+    """读取页面可见的 Toast/Alert 提示信息"""
     selectors = [
         "[data-sonner-toast]",
         ".Toastify__toast",
@@ -398,10 +416,12 @@ def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBo
     dismiss_cookie_banner(page)
 
     before_expired, before_expiry = extract_expiry_info(page)
-    renew_btn = page.locator("button:has-text('Renew Now'), button:has-text('Renew')").first
+    if before_expiry:
+        print(f"  [Renew] 当前时间状态: {before_expiry}")
 
-    if renew_btn.is_visible(timeout=5000) and renew_btn.is_enabled():
-        btn_text = renew_btn.inner_text().strip()
+    renew_btn, btn_text = find_renew_button(page)
+
+    if renew_btn is not None and renew_btn.is_enabled():
         print(f"  [Renew] 点击按钮: {btn_text}")
 
         captured_responses = []
@@ -427,7 +447,6 @@ def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBo
             except Exception:
                 pass
 
-        # 收集续期接口返回与页面弹窗提示
         api_error = ""
         for resp in captured_responses:
             status = resp.status
@@ -447,19 +466,38 @@ def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBo
             print(f"  [Renew Toast] {toast_text}")
 
         toast_lower = toast_text.lower()
-        toast_is_success = any(k in toast_lower for k in ("success", "renewed", "extended", "restored"))
-        toast_is_error = bool(toast_text) and not toast_is_success
+        toast_is_error_kw = any(
+            k in toast_lower
+            for k in (
+                "error",
+                "fail",
+                "cannot",
+                "can't",
+                "unable",
+                "limit",
+                "wait",
+                "too soon",
+                "unauthenticated",
+                "denied",
+                "invalid",
+                "already",
+                "maximum",
+                "max ",
+            )
+        )
+        toast_is_success_kw = any(
+            k in toast_lower for k in ("success", "renewed", "extended", "restored", "added")
+        )
+        toast_is_error = bool(toast_text) and (toast_is_error_kw or not toast_is_success_kw)
 
-        # 若接口报错或弹出错误提示，立刻保留现场截图并上报真实原因
         if api_error or toast_is_error:
             page.screenshot(path=screenshot_path, full_page=False)
             reason = toast_text or api_error
             if toast_text and api_error and toast_text not in api_error:
                 reason = f"{toast_text} ({api_error})"
-            detail = f"\n状态：<code>{esc(before_expiry)}</code>" if before_expiry else ""
-            return f"❌ 服务器 <code>{esc(server_id)}</code> 续期失败\n原因：<code>{esc(reason[:300])}</code>{detail}"
+            detail = f"\n当前时间：<code>{esc(before_expiry)}</code>" if before_expiry else ""
+            return f"❌ 服务器 <code>{esc(server_id)}</code> 续期未生效\n提示：<code>{esc(reason[:300])}</code>{detail}"
 
-        # 无报错时刷新账单页，确认最新剩余/到期时间
         print("  [Renew] 正在刷新账单页校验最新到期时间...")
         goto_with_retry(page, billing_url, sb=sb, retries=2)
         try:
@@ -474,11 +512,11 @@ def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBo
 
         if after_expired and after_expiry == before_expiry:
             return (
-                f"⚠️ 服务器 <code>{esc(server_id)}</code> 已点击续期但到期时间未变化\n"
+                f"⚠️ 服务器 <code>{esc(server_id)}</code> 已点击续期但状态未变化\n"
                 f"当前状态：<code>{esc(after_expiry or '仍显示已过期')}</code>"
             )
 
-        time_line = after_expiry or "已恢复正常（请查看截图）"
+        time_line = after_expiry or "已刷新（请查看截图）"
         print(f"  [Renew] 续期后状态: {time_line}")
         return (
             f"✅ 服务器 <code>{esc(server_id)}</code> 续期成功（<code>{esc(btn_text)}</code>）\n"
@@ -487,6 +525,8 @@ def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBo
 
     page.screenshot(path=screenshot_path, full_page=False)
     time_line = f"\n到期/剩余时间：<code>{esc(before_expiry)}</code>" if before_expiry else ""
+    if renew_btn is not None:
+        return f"ℹ️ 服务器 <code>{esc(server_id)}</code> 暂不可续期（按钮置灰：<code>{esc(btn_text)}</code>）{time_line}"
     return f"ℹ️ 服务器 <code>{esc(server_id)}</code> 暂无需续期（未到窗口期）{time_line}"
 
 
