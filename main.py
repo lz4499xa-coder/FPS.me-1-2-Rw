@@ -51,6 +51,12 @@ def human_move_idle(page):
 
 
 def human_click(page, locator):
+    try:
+        locator.scroll_into_view_if_needed(timeout=3000)
+        human_pause(0.2, 0.4)
+    except Exception:
+        pass
+
     box = locator.bounding_box()
     if box:
         x = box["x"] + box["width"] * random.uniform(0.28, 0.72)
@@ -318,12 +324,12 @@ def find_renew_button(page):
     return None, ""
 
 
-def extract_expiry_info(page) -> tuple[bool, str]:
-    """提取账单页的过期状态、剩余时间徽章与到期日期"""
+def extract_expiry_info(page) -> tuple[bool, str, str]:
+    """返回 (是否过期, 展示用剩余与到期文案, 用于严格比对的到期日期戳)"""
     try:
         raw_text = page.locator("body").inner_text(timeout=5000)
     except Exception:
-        return False, ""
+        return False, "", ""
 
     lines = [" ".join(line.split()) for line in raw_text.splitlines() if line.strip()]
     lower_all = raw_text.lower()
@@ -336,11 +342,13 @@ def extract_expiry_info(page) -> tuple[bool, str]:
         re.I,
     )
     exp_start_pattern = re.compile(
-        r"^(server\s+expired|server\s+expires|expires\b|time\s+remaining|remaining\s+time|next\s+renewal|valid\s+until|active\s+until)",
+        r"^(server\s+expired|server\s+expires|expires\b|until\b|time\s+remaining|remaining\s+time|next\s+renewal|valid\s+until|active\s+until)",
         re.I,
     )
+    exact_date_pattern = re.compile(r"^(server\s+expired|server\s+expires|expires\b|until\b)", re.I)
 
     matched = []
+    exact_date = ""
     for i, line in enumerate(lines):
         entry = ""
         if rem_pattern.search(line):
@@ -351,10 +359,13 @@ def extract_expiry_info(page) -> tuple[bool, str]:
             else:
                 entry = line
 
-        if entry and len(entry) <= 100 and entry not in matched:
-            matched.append(entry)
+        if entry and len(entry) <= 100:
+            if entry not in matched:
+                matched.append(entry)
+            if not exact_date and exact_date_pattern.match(entry):
+                exact_date = entry
 
-    return is_expired, " | ".join(matched[:2])
+    return is_expired, " | ".join(matched[:2]), exact_date
 
 
 def extract_toast_text(page) -> str:
@@ -384,24 +395,82 @@ def extract_toast_text(page) -> str:
     return " | ".join(messages)
 
 
-def _extract_api_message(body_text: str) -> str:
+def handle_renew_modal_if_present(page) -> tuple[bool, str]:
+    """检测点击续期后是否弹出二次确认框或 Turnstile 验证框"""
+    dialog_selectors = [
+        "[role='dialog']",
+        "[role='alertdialog']",
+        "dialog[open]",
+        ".modal[open]",
+    ]
+    confirm_pattern = re.compile(
+        r"(confirm|renew|\+?\s*add\s+\d+|extend|continue|submit|yes|proceed)",
+        re.I,
+    )
+
+    for sel in dialog_selectors:
+        dialogs = page.locator(sel)
+        count = dialogs.count()
+        for i in range(count):
+            dlg = dialogs.nth(i)
+            try:
+                if not dlg.is_visible(timeout=500):
+                    continue
+                dlg_text = " ".join(dlg.inner_text(timeout=1500).split())
+                if not dlg_text or "necessary cookies" in dlg_text.lower():
+                    continue
+
+                print(f"  [Renew Modal] 检测到弹窗: {dlg_text[:200]}")
+
+                if (
+                    dlg.locator(
+                        "iframe[src*='challenges.cloudflare.com'], .cf-turnstile, input[name='cf-turnstile-response']"
+                    ).count()
+                    > 0
+                ):
+                    if not wait_for_turnstile(page, max_wait=36):
+                        return True, "续期弹窗中的 Cloudflare Turnstile 验证超时"
+
+                btns = dlg.locator("button").filter(has_text=confirm_pattern)
+                for j in range(btns.count()):
+                    b = btns.nth(j)
+                    if not b.is_visible(timeout=500) or not b.is_enabled():
+                        continue
+                    b_txt = " ".join(b.inner_text(timeout=1000).split())
+                    if any(bad in b_txt.lower() for bad in ("cancel", "close", "upgrade", "pro", "delete")):
+                        continue
+                    print(f"  [Renew Modal] 点击弹窗确认按钮: {b_txt}")
+                    human_click(page, b)
+                    human_pause(4.5, 6.5)
+                    return True, ""
+
+                return True, f"弹窗未找到可用确认按钮: {dlg_text[:150]}"
+            except Exception:
+                continue
+    return False, ""
+
+
+def _parse_api_response(body_text: str) -> tuple[bool, str]:
+    """返回 (JSON 是否显式报错, 摘要消息)"""
     if not body_text:
-        return ""
+        return False, ""
     try:
         data = json.loads(body_text)
         if isinstance(data, dict):
+            has_err = bool(data.get("error")) or data.get("success") is False or bool(data.get("errors"))
             for key in ("message", "error", "detail"):
                 if data.get(key):
-                    return str(data[key])
+                    return has_err, str(data[key])
             errors = data.get("errors")
             if isinstance(errors, list) and errors:
                 first = errors[0]
                 if isinstance(first, dict):
-                    return str(first.get("detail") or first.get("message") or first)
-                return str(first)
+                    return True, str(first.get("detail") or first.get("message") or first)
+                return True, str(first)
+            return has_err, body_text[:200]
     except Exception:
         pass
-    return body_text[:200]
+    return False, body_text[:200]
 
 
 def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBoxManager | None = None) -> str:
@@ -415,9 +484,9 @@ def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBo
     human_pause(2.5, 4.5)
     dismiss_cookie_banner(page)
 
-    before_expired, before_expiry = extract_expiry_info(page)
+    before_expired, before_expiry, before_date = extract_expiry_info(page)
     if before_expiry:
-        print(f"  [Renew] 当前时间状态: {before_expiry}")
+        print(f"  [Renew] 点击前状态: {before_expiry}")
 
     renew_btn, btn_text = find_renew_button(page)
 
@@ -428,15 +497,31 @@ def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBo
 
         def on_response(resp):
             try:
-                if resp.request.method in ("POST", "PUT", "PATCH") and "panel.fps.ms" in resp.url:
+                if resp.request.method in ("POST", "PUT", "PATCH") and "fps.ms" in resp.url:
                     captured_responses.append(resp)
             except Exception:
                 pass
 
         page.on("response", on_response)
+        modal_err = ""
         try:
             human_click(page, renew_btn)
-            human_pause(4.5, 6.5)
+            human_pause(3.0, 4.5)
+
+            # 1) 检查是否弹出二次确认弹窗/验证弹窗
+            modal_found, modal_err = handle_renew_modal_if_present(page)
+
+            # 2) 如果未弹弹窗且未发出任何后台请求，检查是否出现页内 Turnstile
+            if not modal_found and not captured_responses and locate_turnstile_box(page):
+                print("  [Renew] 检测到页内 Turnstile 验证，等待通过...")
+                if wait_for_turnstile(page, max_wait=36):
+                    retry_btn, _ = find_renew_button(page)
+                    if retry_btn is not None and retry_btn.is_enabled():
+                        human_click(page, retry_btn)
+                        human_pause(4.0, 6.0)
+                else:
+                    modal_err = "续期页内 Cloudflare Turnstile 验证超时"
+
             try:
                 page.wait_for_load_state("networkidle", timeout=12000)
             except Exception:
@@ -448,6 +533,7 @@ def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBo
                 pass
 
         api_error = ""
+        api_summary = ""
         for resp in captured_responses:
             status = resp.status
             body_text = ""
@@ -456,9 +542,11 @@ def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBo
                     body_text = resp.text().strip()[:400]
                 except Exception:
                     pass
-            msg = _extract_api_message(body_text)
+            json_err, msg = _parse_api_response(body_text)
             print(f"  [Renew API] HTTP {status} {resp.url} -> {msg or '(empty)'}")
-            if status >= 400 and not api_error:
+            if msg and not api_summary:
+                api_summary = msg
+            if (status >= 400 or json_err) and not api_error:
                 api_error = f"HTTP {status}: {msg}" if msg else f"HTTP {status}"
 
         toast_text = extract_toast_text(page)
@@ -490,14 +578,21 @@ def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBo
         )
         toast_is_error = bool(toast_text) and (toast_is_error_kw or not toast_is_success_kw)
 
-        if api_error or toast_is_error:
+        # 如果弹窗出错、接口报错、Toast 报错，或压根没发出任何后台请求，立刻保留现场截图（不刷新）
+        if modal_err or api_error or toast_is_error or not captured_responses:
             page.screenshot(path=screenshot_path, full_page=False)
-            reason = toast_text or api_error
-            if toast_text and api_error and toast_text not in api_error:
-                reason = f"{toast_text} ({api_error})"
+            if modal_err:
+                reason = modal_err
+            elif api_error or toast_is_error:
+                reason = toast_text or api_error
+                if toast_text and api_error and toast_text not in api_error:
+                    reason = f"{toast_text} ({api_error})"
+            else:
+                reason = f"已点击「{btn_text}」但未检测到后台续期请求（请查看截图确认是否有未识别弹窗或限制）"
             detail = f"\n当前时间：<code>{esc(before_expiry)}</code>" if before_expiry else ""
-            return f"❌ 服务器 <code>{esc(server_id)}</code> 续期未生效\n提示：<code>{esc(reason[:300])}</code>{detail}"
+            return f"⚠️ 服务器 <code>{esc(server_id)}</code> 续期未生效\n说明：<code>{esc(reason[:300])}</code>{detail}"
 
+        # 后台请求正常完成后刷新账单页，严格比对到期时间是否变化
         print("  [Renew] 正在刷新账单页校验最新到期时间...")
         goto_with_retry(page, billing_url, sb=sb, retries=2)
         try:
@@ -507,13 +602,17 @@ def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBo
         human_pause(2.5, 4.0)
         dismiss_cookie_banner(page)
 
-        after_expired, after_expiry = extract_expiry_info(page)
+        after_expired, after_expiry, after_date = extract_expiry_info(page)
         page.screenshot(path=screenshot_path, full_page=False)
 
-        if after_expired and after_expiry == before_expiry:
+        date_unchanged = bool(before_date and after_date and before_date == after_date and before_expired == after_expired)
+        if date_unchanged:
+            extra = f"（接口返回：{api_summary}）" if api_summary else "（可能已达平台最大可叠加时长上限）"
+            print(f"  [Renew] 到期时间未变化: {after_expiry} {extra}")
             return (
-                f"⚠️ 服务器 <code>{esc(server_id)}</code> 已点击续期但状态未变化\n"
-                f"当前状态：<code>{esc(after_expiry or '仍显示已过期')}</code>"
+                f"⚠️ 服务器 <code>{esc(server_id)}</code> 已提交续期但到期时间未增加\n"
+                f"说明：<code>{esc(extra[:200])}</code>\n"
+                f"到期/剩余时间：<code>{esc(after_expiry or before_expiry)}</code>"
             )
 
         time_line = after_expiry or "已刷新（请查看截图）"
