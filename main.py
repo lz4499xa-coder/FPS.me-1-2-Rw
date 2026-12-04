@@ -295,6 +295,97 @@ def discover_server_ids(page) -> list[str]:
     return ids
 
 
+def extract_expiry_info(page) -> tuple[bool, str]:
+    """提取账单页的过期状态与到期/剩余时间"""
+    try:
+        raw_text = page.locator("body").inner_text(timeout=5000)
+    except Exception:
+        return False, ""
+
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    lower_all = raw_text.lower()
+    is_expired = any(
+        k in lower_all for k in ("free server expired", "time to renew", "server expired")
+    )
+
+    label_keywords = (
+        "server expired",
+        "server expires",
+        "expires in",
+        "expires at",
+        "expires on",
+        "expires:",
+        "expiring",
+        "time remaining",
+        "remaining time",
+        "renews in",
+        "next renewal",
+        "valid until",
+        "active until",
+        "renewal window",
+    )
+
+    matched = []
+    for i, line in enumerate(lines):
+        low = line.lower()
+        if any(k in low for k in label_keywords):
+            if not re.search(r"\d", line) and i + 1 < len(lines):
+                entry = f"{line} {lines[i + 1]}"
+            else:
+                entry = line
+            if entry not in matched:
+                matched.append(entry)
+
+    return is_expired, " | ".join(matched[:2])
+
+
+def extract_toast_text(page) -> str:
+    """读取页面可见的 Toast/Alert 提示信息（如右下角错误弹窗）"""
+    selectors = [
+        "[data-sonner-toast]",
+        ".Toastify__toast",
+        "[role='alert']",
+        "[role='status']",
+    ]
+    messages = []
+    for sel in selectors:
+        try:
+            locs = page.locator(sel)
+            count = min(locs.count(), 5)
+            for i in range(count):
+                item = locs.nth(i)
+                if item.is_visible(timeout=500):
+                    box = item.bounding_box()
+                    if not box or box["width"] < 30 or box["height"] < 14:
+                        continue
+                    txt = " ".join(item.inner_text(timeout=1000).split())
+                    if txt and txt not in messages:
+                        messages.append(txt)
+        except Exception:
+            continue
+    return " | ".join(messages)
+
+
+def _extract_api_message(body_text: str) -> str:
+    if not body_text:
+        return ""
+    try:
+        data = json.loads(body_text)
+        if isinstance(data, dict):
+            for key in ("message", "error", "detail"):
+                if data.get(key):
+                    return str(data[key])
+            errors = data.get("errors")
+            if isinstance(errors, list) and errors:
+                first = errors[0]
+                if isinstance(first, dict):
+                    return str(first.get("detail") or first.get("message") or first)
+                return str(first)
+    except Exception:
+        pass
+    return body_text[:200]
+
+
 def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBoxManager | None = None) -> str:
     billing_url = f"https://panel.fps.ms/server/{server_id}/billing"
     print(f"  [Renew] 访问服务器 {server_id} 账单页...")
@@ -306,21 +397,97 @@ def process_single_server(page, server_id: str, screenshot_path: str, sb: SingBo
     human_pause(2.5, 4.5)
     dismiss_cookie_banner(page)
 
+    before_expired, before_expiry = extract_expiry_info(page)
     renew_btn = page.locator("button:has-text('Renew Now'), button:has-text('Renew')").first
+
     if renew_btn.is_visible(timeout=5000) and renew_btn.is_enabled():
         btn_text = renew_btn.inner_text().strip()
         print(f"  [Renew] 点击按钮: {btn_text}")
-        human_click(page, renew_btn)
-        human_pause(5.0, 7.5)
+
+        captured_responses = []
+
+        def on_response(resp):
+            try:
+                if resp.request.method in ("POST", "PUT", "PATCH") and "panel.fps.ms" in resp.url:
+                    captured_responses.append(resp)
+            except Exception:
+                pass
+
+        page.on("response", on_response)
+        try:
+            human_click(page, renew_btn)
+            human_pause(4.5, 6.5)
+            try:
+                page.wait_for_load_state("networkidle", timeout=12000)
+            except Exception:
+                pass
+        finally:
+            try:
+                page.remove_listener("response", on_response)
+            except Exception:
+                pass
+
+        # 收集续期接口返回与页面弹窗提示
+        api_error = ""
+        for resp in captured_responses:
+            status = resp.status
+            body_text = ""
+            if status not in (204, 301, 302, 303, 307, 308):
+                try:
+                    body_text = resp.text().strip()[:400]
+                except Exception:
+                    pass
+            msg = _extract_api_message(body_text)
+            print(f"  [Renew API] HTTP {status} {resp.url} -> {msg or '(empty)'}")
+            if status >= 400 and not api_error:
+                api_error = f"HTTP {status}: {msg}" if msg else f"HTTP {status}"
+
+        toast_text = extract_toast_text(page)
+        if toast_text:
+            print(f"  [Renew Toast] {toast_text}")
+
+        toast_lower = toast_text.lower()
+        toast_is_success = any(k in toast_lower for k in ("success", "renewed", "extended", "restored"))
+        toast_is_error = bool(toast_text) and not toast_is_success
+
+        # 若接口报错或弹出错误提示，立刻保留现场截图并上报真实原因
+        if api_error or toast_is_error:
+            page.screenshot(path=screenshot_path, full_page=False)
+            reason = toast_text or api_error
+            if toast_text and api_error and toast_text not in api_error:
+                reason = f"{toast_text} ({api_error})"
+            detail = f"\n状态：<code>{esc(before_expiry)}</code>" if before_expiry else ""
+            return f"❌ 服务器 <code>{esc(server_id)}</code> 续期失败\n原因：<code>{esc(reason[:300])}</code>{detail}"
+
+        # 无报错时刷新账单页，确认最新剩余/到期时间
+        print("  [Renew] 正在刷新账单页校验最新到期时间...")
+        goto_with_retry(page, billing_url, sb=sb, retries=2)
         try:
             page.wait_for_load_state("networkidle", timeout=15000)
         except Exception:
             pass
+        human_pause(2.5, 4.0)
+        dismiss_cookie_banner(page)
+
+        after_expired, after_expiry = extract_expiry_info(page)
         page.screenshot(path=screenshot_path, full_page=False)
-        return f"✅ 服务器 <code>{esc(server_id)}</code> 续期成功（<code>{esc(btn_text)}</code>）"
+
+        if after_expired and after_expiry == before_expiry:
+            return (
+                f"⚠️ 服务器 <code>{esc(server_id)}</code> 已点击续期但到期时间未变化\n"
+                f"当前状态：<code>{esc(after_expiry or '仍显示已过期')}</code>"
+            )
+
+        time_line = after_expiry or "已恢复正常（请查看截图）"
+        print(f"  [Renew] 续期后状态: {time_line}")
+        return (
+            f"✅ 服务器 <code>{esc(server_id)}</code> 续期成功（<code>{esc(btn_text)}</code>）\n"
+            f"到期/剩余时间：<code>{esc(time_line)}</code>"
+        )
 
     page.screenshot(path=screenshot_path, full_page=False)
-    return f"ℹ️ 服务器 <code>{esc(server_id)}</code> 暂无需续期（未到窗口期）"
+    time_line = f"\n到期/剩余时间：<code>{esc(before_expiry)}</code>" if before_expiry else ""
+    return f"ℹ️ 服务器 <code>{esc(server_id)}</code> 暂无需续期（未到窗口期）{time_line}"
 
 
 def run_account(account: dict, used_ips: dict[str, str], total_accounts: int):
