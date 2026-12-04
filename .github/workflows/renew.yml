@@ -48,9 +48,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: data/profiles
-          key: fpsms-profiles-${{ github.run_id }}
+          key: fpsms-chrome-v2-${{ github.run_id }}
           restore-keys: |
-            fpsms-profiles-
+            fpsms-chrome-v2-
 
       - name: Run auto-renew script
         env:
@@ -64,11 +64,11 @@ jobs:
           ACCOUNT_COOLDOWN_MAX: ${{ vars.ACCOUNT_COOLDOWN_MAX || '90' }}
           ALLOW_DIRECT_SINGLE: ${{ vars.ALLOW_DIRECT_SINGLE || 'false' }}
         run: |
-          xvfb-run -a --server-args="-screen 0 1920x1080x24" python -u main.py
+          xvfb-run -a --server-args="-screen 0 1920x1080x24 -ac +extension GLX +render -noreset" python -u main.py
 
       - name: Save browser profiles cache
         if: always()
         uses: actions/cache/save@v4
         with:
           path: data/profiles
-          key: fpsms-profiles-${{ github.run_id }}
+          key: fpsms-chrome-v2-${{ github.run_id }}
