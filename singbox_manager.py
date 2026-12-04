@@ -50,7 +50,8 @@ class SingBoxManager:
             return {}
 
         sni = params.get("sni", [default_sni])[0] or default_sni
-        insecure = params.get("insecure", params.get("allowInsecure", ["0"]))[0].lower() in ("1", "true")
+        insecure_vals = params.get("insecure", []) + params.get("allowInsecure", [])
+        insecure = any(v.lower() in ("1", "true") for v in insecure_vals)
 
         tls_cfg = {
             "enabled": True,
@@ -173,6 +174,20 @@ class SingBoxManager:
                 "password": _extract_userinfo(u),
                 "tls": self._parse_tls(params, u.hostname, force_enable=True),
             }
+            # 兼容端口跳跃参数 mport=20000-30000
+            mport = params.get("mport", [""])[0].strip()
+            if mport:
+                ports = []
+                for seg in mport.split(","):
+                    seg = seg.strip()
+                    if "-" in seg:
+                        ports.append(seg.replace("-", ":"))
+                    elif seg.isdigit():
+                        ports.append(f"{seg}:{seg}")
+                if ports:
+                    outbound["server_ports"] = ports
+                    outbound.pop("server_port", None)
+
             obfs = params.get("obfs", [""])[0].lower()
             if obfs and obfs != "none":
                 outbound["obfs"] = {
@@ -200,7 +215,7 @@ class SingBoxManager:
     def _build_config(self) -> str:
         outbound = self._parse_uri_to_outbound(self.proxy_uri)
         config = {
-            "log": {"level": "warn", "timestamp": True},
+            "log": {"level": "info", "timestamp": True},
             "inbounds": [
                 {
                     "type": "mixed",
@@ -247,32 +262,58 @@ class SingBoxManager:
         self.stop()
         raise TimeoutError(f"[{self.tag_name}] sing-box 端口监听超时。")
 
-    def verify_exit_ip(self) -> dict:
-        proxies = {"http": self.http_proxy_url, "https": self.http_proxy_url}
+    def _restart_for_retry(self):
+        self.stop()
+        time.sleep(3)
+        self.listen_port = _get_free_port()
+        self.runtime_config_path = f"/tmp/singbox_{self.listen_port}.json"
+        self.log_path = f"/tmp/singbox_{self.listen_port}.log"
+        self.start()
+
+    def verify_exit_ip(self, max_retries: int = 3) -> dict:
         endpoints = [
             "https://ipinfo.io/json",
-            "https://ipapi.co/json/",
             "https://api.ipify.org?format=json",
+            "https://ipapi.co/json/",
         ]
         last_err = None
-        for url in endpoints:
-            try:
-                resp = requests.get(url, proxies=proxies, timeout=15)
-                resp.raise_for_status()
-                data = resp.json()
-                ip = data.get("ip")
-                if ip:
-                    return {
-                        "ip": ip,
-                        "country": data.get("country") or data.get("country_code") or "Unknown",
-                        "timezone": data.get("timezone") or "",
-                    }
-            except Exception as e:
-                last_err = e
+
+        for attempt in range(1, max_retries + 1):
+            proxies = {"http": self.http_proxy_url, "https": self.http_proxy_url}
+            for url in endpoints:
+                try:
+                    resp = requests.get(url, proxies=proxies, timeout=18)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    ip = data.get("ip")
+                    if ip:
+                        country = data.get("country") or data.get("country_code") or ""
+                        tz = data.get("timezone") or ""
+                        if not country or not tz:
+                            try:
+                                info = requests.get("https://ipinfo.io/json", proxies=proxies, timeout=10).json()
+                                country = info.get("country") or country
+                                tz = info.get("timezone") or tz
+                            except Exception:
+                                pass
+                        return {
+                            "ip": ip,
+                            "country": country or "Unknown",
+                            "timezone": tz,
+                        }
+                except Exception as e:
+                    last_err = e
+
+            if attempt < max_retries:
+                print(
+                    f"[sing-box:{self.tag_name}] 第 {attempt}/{max_retries} 次出口校验超时，"
+                    f"重启 sing-box 重新建立连接..."
+                )
+                self._restart_for_retry()
 
         sb_log = self._read_log().strip()
         raise RuntimeError(
-            f"[{self.tag_name}] 代理连通性校验失败: {last_err}\n"
+            f"[{self.tag_name}] 代理连通性校验失败（已重试 {max_retries} 次）: {last_err}\n"
             f"--- sing-box 日志 ---\n{sb_log or '(无日志输出)'}"
         )
 
